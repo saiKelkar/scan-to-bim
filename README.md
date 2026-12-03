@@ -5,7 +5,7 @@ A classical (no deep learning) pipeline that turns one scanned room into a simpl
 **Input:** one room from the [S3DIS dataset](http://buildingparser.stanford.edu/dataset.html) (Stanford Large-Scale 3D Indoor Spaces).
 **Output:** an IFC4 file with the floor slab, walls, and door and window openings, plus evaluation figures and metrics.
 
-![IFC model exported from S3DIS Area 5, office_39](docs/ifc_model.png)
+![IFC model exported from S3DIS Area 5, office_39](S3DIS/outputs_Area_5/ifc_office_39.png)
 
 ## What it does
 
@@ -18,7 +18,7 @@ A classical (no deep learning) pipeline that turns one scanned room into a simpl
 
    Pieces of the same wall are merged, and wall ends are snapped to clean corners.
 4. **Openings.** Each wall is flattened to an elevation grid, and empty rectangular regions become candidate openings, classified as door, window or opening.
-![Window (blue) and door (red) cut into the walls, S3DIS Area 5, WC_1](docs/ifc_WC_1.png)
+![Window (blue) and door (red) cut into the walls, S3DIS Area 5, WC_1](S3DIS/outputs_Area_5/ifc_WC_1.png)
    A gap can also be wall the scanner never saw because furniture was in front. If furniture covers more than 30% of a gap, it is marked **UNCERTAIN** instead of being called an opening, and it is left out of the IFC. Points seen *through* a gap are recorded as evidence that it is a real opening.
 5. **Evaluation against S3DIS labels.** Per-class IoU, precision, recall and confusion matrix (floor, ceiling, wall, door, window, other), plus floor and ceiling height error, wall count, and door and window matching.
 6. **IFC export.** IfcWall, IfcSlab, IfcOpeningElement (voiding the wall), IfcDoor and IfcWindow, via IfcOpenShell. The file passes IfcOpenShell's schema validation.
