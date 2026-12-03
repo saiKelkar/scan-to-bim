@@ -206,3 +206,5 @@ runs/
 .obsidian/
 *.zip
 Stanford3dDataset*/
+
+!requirements.txt

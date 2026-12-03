@@ -1,0 +1,7 @@
+open3d
+ifcopenshell>=0.8
+plotly
+numpy
+pandas
+scipy
+matplotlib
