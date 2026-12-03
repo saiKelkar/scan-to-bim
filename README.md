@@ -1,47 +1,73 @@
-# Scan-to-BIM: Automated 3D Reconstruction Pipeline
-Status: Work in Progress / Active Development
+# Scan-to-BIM: from an indoor point cloud to an IFC model
 
+A classical (no deep learning) pipeline that turns one scanned room into a simple BIM model, and measures how well it did against ground truth.
 
-## Project Overview
-Manual Building Information Modeling (BIM) generation for existing environments is a labor-intensive, error-prone, and expensive process. This creates a significant bottleneck for the digital transformation of the real estate industry, hindering efficient facility management and the scalability of PropTech solutions.
+**Input:** one room from the [S3DIS dataset](http://buildingparser.stanford.edu/dataset.html) (Stanford Large-Scale 3D Indoor Spaces).
+**Output:** an IFC4 file with the floor slab, walls, and door and window openings, plus evaluation figures and metrics.
 
-This project aims to develop a custom computational pipeline that utilizes 3D Deep Learning to segment unstructured 3D point cloud data into semantically rich, structured 3D BIM models.
+![Exported IFC model](docs/ifc_model.png)
 
-## Core Objectives
-* **Automate Reconstruction:** Bridge the gap between physical site conditions and digital twin environments.
-* **Data Utilization:** Leverage the **S3DIS (Stanford Large-Scale 3D Indoor Spaces)** dataset to train and test segmentation pipelines.
-* **Reduce Barriers:** Lower the technical and financial barriers to digitizing existing undocumented building stock.
+## What it does
 
-## Tech Stack & Tools
-* **Deep Learning:** RandLA-Net (Transitioned from PointNet)
-* **Data Processing:** Open3D, NumPy, Pandas
-* **Programming Language:** Python
-* **BIM Interoperability:** IFC (Industry Foundation Classes) Export
-* **Evaluation:** Confusion Matrix, mIoU (Mean Intersection over Union)
-* **Core Concepts:** 3D Deep Learning, Computer Vision, Spatial Data Analysis, Photogrammetry
+1. **Load and clean.** Voxel downsampling (3 cm), statistical outlier removal, surface normals.
+2. **Floor and ceiling.** Height histogram of horizontal surfaces.
+3. **Walls.** Iterative RANSAC on vertical points, then three checks that reject what is not a wall:
+   - too short or too low to be a wall;
+   - **vertical surface behind it**, which is how a bookcase front is told apart from a real wall;
+   - **lies behind another wall**, which removes corridor walls seen through an open door.
 
-## Technical Evolution & Current Bottlenecks
-### 1. Model Pivot: PointNet -> RandLA-Net
-The project initially utilized **PointNet**, which proved insufficient for architectural-scale environments.
-* **The Problem:** PointNet struggles with large-scale scenes and requires heavy downsampling, leading to the loss of critical geometric features and spatial context.
-* **The Solution:** Shifted to **RandLA-Net**. By leveraging **Local Feature Aggregation**, the pipeline can now process massive point clouds efficiently without sacrificing the local geometric details necessary for accurate architectural element identification.
+   Pieces of the same wall are merged, and wall ends are snapped to clean corners.
+4. **Openings.** Each wall is flattened to an elevation grid, and empty rectangular regions become candidate openings, classified as door, window or opening.
+   A gap can also be wall the scanner never saw because furniture was in front. If furniture covers more than 30% of a gap, it is marked **UNCERTAIN** instead of being called an opening, and it is left out of the IFC. Points seen *through* a gap are recorded as evidence that it is a real opening.
+5. **Evaluation against S3DIS labels.** Per-class IoU, precision, recall and confusion matrix (floor, ceiling, wall, door, window, other), plus floor and ceiling height error, wall count, and door and window matching.
+6. **IFC export.** IfcWall, IfcSlab, IfcOpeningElement (voiding the wall), IfcDoor and IfcWindow, via IfcOpenShell. The file passes IfcOpenShell's schema validation.
 
-### 2. Data Strategy: Custom Scans & Manual Annotation
-While the **S3DIS (Stanford Large-Scale 3D Indoor Spaces)** dataset provides a strong foundation, real-world spatial morphologies often contain noise not captured in academic datasets.
-* **Current Effort:** Training on the 6 areas of the S3DIS dataset to establish baseline semantic accuracy.
-* **Handling Sparsity:** Developing filtering algorithms to manage noise and varying point densities typical of real-world 3D acquisition, ensuring the model generalizes beyond academic datasets.
+## Results
 
-### 3. Evaluation & Actionable Output
-The focus has shifted from simple segmentation to professional-grade interoperability:
-* **Validation:** Implementing a **Confusion Matrix** to analyze classification errors between similar architectural classes (e.g., walls vs. columns).
-* **BIM Integration:** Developing an export module to translate segmented point clusters into the **IFC format**, allowing for direct integration into professional BIM workflows such as **Revit** and **ArchiCAD**.
+**Headline: on S3DIS Area 5, which was never used for tuning, wall IoU is 0.63 (mean), floor 0.93 and ceiling 0.86 (median 0.93), across 67 rooms.**
 
+| Data | Role | Rooms | Floor IoU | Ceiling IoU | Wall IoU (mean / median) | Door IoU | Flagged REVIEW |
+|---|---|---|---|---|---|---|---|
+| **S3DIS Area 5** | **held-out test** | 67 of 68 | **0.93** | **0.86** (median 0.93) | **0.63 / 0.63** | 0.04 | storage_2 |
+| S3DIS Area 1 | development (settings tuned here) | 43 of 44 | 0.91 | 0.91 | 0.60 / 0.63 | 0.01 | hallway_8 (stairwell) |
+| Synthetic test room | unit test | 1 | 0.97 | 0.98 | 0.87 | — | — |
 
-## Projected Impact
-Once fully operational, this framework will enable faster property valuations, streamline renovation workflows, and provide a scalable foundation for AI-driven spatial analysis in the real estate and urban analytics sectors.
+**Wall IoU by room type, Area 5:** hallways 0.81 (15 rooms), pantry 0.88, WC 0.71, lobby 0.72, conference rooms 0.59, offices 0.56 (42 rooms), storage rooms 0.52.
 
-## Future Roadmap: End-to-End Acquisition
-The current pipeline assumes high-density 3D data. The next phase focuses on Metric Scale Recovery from standard 2D imagery to democratize BIM creation for undocumented building stock:
-* **Metric-Depth Estimation:** Exploring the integration of Monocular Depth Estimation models to predict spatial geometry from single-view Android imagery.
-* **Structure from Motion (SfM) Integration:** Utilizing SfM pipelines to generate sparse point clouds from unordered image collections, followed by Visual-Inertial Odometry (VIO) data to recover absolute metric scale.
-* **Monocular to Semantic:** Bridging the gap between 2D pixel-wise segmentation and 3D semantic labels, allowing for the generation of lod-100 (level of development) BIM models from basic site walk-throughs. 
+**How the settings were chosen.** All thresholds were set on Area 1 by looking at the worst rooms and fixing clear failures. Three changes were made: walls visible only above furniture are accepted if they reach the ceiling; pieces of a confirmed wall on the far side of a doorway are joined to it; and rooms with surfaces below the floor (stairwells) are flagged REVIEW instead of being scored. The settings were then frozen (`frozen_params.json`) and the pipeline was run once on Area 5. Area 5 scored slightly *higher* than Area 1, so the rules were not over-fitted to the rooms they were tuned on.
+
+**What the numbers mean.** Hallways score well because they are long, uncluttered planes. Offices and storage rooms score lowest because furniture hides most of the wall, and because objects mounted on walls (whiteboards, pin boards) sit in the wall plane: the pipeline calls them wall, while S3DIS labels them *board* or *clutter*. For a BIM model that is arguably the right answer, but it lowers IoU. Doors are almost never found, because most S3DIS doors are closed or ajar and look like wall; that is the main motivation for stage 2.
+
+The synthetic room (`tests/make_synthetic_room.py`) is written in the exact S3DIS file format, with an open doorway, a closed door, a window, a bookcase and board against a wall, furniture and scanner noise. It tests that every step works, and the same room rotated by 27° gives the same walls and openings (wall IoU 0.89).
+
+## Run it
+
+Open `scan_to_bim.ipynb` in Google Colab. Run the cells top to bottom. The first run downloads S3DIS (Aligned Version, about 4 GB) from a mirror, keeps a copy in your Drive, and unzips only Area_1. Every threshold is in one settings cell, in metres.
+
+To test without S3DIS:
+
+```bash
+python tests/make_synthetic_room.py tests/data
+S3DIS_ROOT=tests/data S3DIS_AREA=Area_T S3DIS_ROOM=testRoom_1 OUT_DIR=tests/out python scan_to_bim.py
+```
+
+## Known limitations
+
+- **Closed doors are not detected.** The leaf sits almost in the wall plane, so it looks like wall.
+- **Wall thickness is assumed (20 cm),** because an interior scan sees only one face.
+- **One room at a time.** Shared walls between rooms are not joined.
+- **Walls must be vertical planes, and floors and ceilings flat.**
+- **Window detection relies on glass being sparse in the scan.**
+- **Thresholds were set by hand** on Area 1, then frozen before testing on Area 5.
+- **A room boundary with no wall** (an open side or a glass partition, e.g. Area 1 conferenceRoom_2) can produce false walls from surfaces beyond it.
+
+## Roadmap
+
+- **Stage 2:** a learned segmentation model (RandLA-Net via Open3D-ML) as input to the same geometry and IFC steps, compared against this baseline.
+- **Stage 3:** capture a real room with a phone (photogrammetry), run the pipeline, and check dimensions against tape measurements.
+
+Earlier exploration notebooks (PointNet on a single room) are kept in `archive/`.
+
+## Data citation
+
+Armeni, I. et al. *3D Semantic Parsing of Large-Scale Indoor Spaces.* CVPR 2016.
