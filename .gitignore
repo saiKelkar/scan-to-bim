@@ -202,6 +202,7 @@ env/
 runs/
 *.pt
 
-*data/.obsidian/
+*data/
+.obsidian/
 *.zip
 Stanford3dDataset*/
