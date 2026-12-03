@@ -43,7 +43,10 @@ def box(xmin, ymin, zmin, xmax, ymax, zmax, faces=("top", "x0", "x1", "y0", "y1"
     return np.vstack(pts)
 
 
-def main(root):
+def main(root, area="Area_T", room="testRoom_1", seed=7, lx=None, ly=None, h=None, rot_deg=0.0):
+    global rng, LX, LY, H
+    rng = np.random.default_rng(seed)
+    LX, LY, H = lx or LX, ly or LY, h or H
     x0, y0, x1, y1 = X0, Y0, X0 + LX, Y0 + LY
     objs = {}
     # floor: hidden under the bookcase footprint
@@ -69,7 +72,10 @@ def main(root):
     objs["clutter_1"] = np.vstack([rect([x0 + 0.8, y0 - 1.5, 0], [1.4, 0, 0], [0, 1.4, 0]),
                                    rect([x0 + 0.8, y0 - 1.6, 0], [1.4, 0, 0], [0, 0, 2.4])[::3]])
 
-    d = os.path.join(root, "Area_T", "testRoom_1", "Annotations")
+    if rot_deg:
+        th = np.radians(rot_deg); R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        objs = {k: np.c_[v[:, :2] @ R.T, v[:, 2]] for k, v in objs.items()}
+    d = os.path.join(root, area, room, "Annotations")
     os.makedirs(d, exist_ok=True)
     cols = {"floor": (90, 90, 90), "ceiling": (200, 200, 200), "wall": (180, 170, 150), "door": (120, 70, 40),
             "window": (150, 200, 230), "board": (240, 240, 240), "bookcase": (110, 80, 50), "table": (140, 100, 60),

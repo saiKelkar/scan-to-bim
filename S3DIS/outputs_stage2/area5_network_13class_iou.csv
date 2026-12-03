@@ -1,0 +1,14 @@
+,IoU
+ceiling,0.873
+floor,0.97
+wall,0.734
+beam,0.0
+column,0.129
+window,0.571
+door,0.291
+table,0.665
+chair,0.75
+sofa,0.458
+bookcase,0.611
+board,0.545
+clutter,0.415
