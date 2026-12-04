@@ -1,0 +1,6 @@
+,floor,ceiling,wall,door,window
+Geometry only,0.931,0.856,0.628,0.039,0.025
+PointNet++ only,0.965,0.911,0.697,0.27,0.413
+PointNet++ + geometry (hybrid),0.933,0.862,0.732,0.191,0.065
+RandLA-Net only,0.973,0.924,0.735,0.379,0.48
+RandLA-Net + geometry (hybrid),0.932,0.862,0.747,0.269,0.076

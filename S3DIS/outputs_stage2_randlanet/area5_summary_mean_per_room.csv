@@ -1,0 +1,4 @@
+,floor,ceiling,wall,door,window
+Baseline (geometry),0.931,0.856,0.628,0.039,0.025
+Network only,0.973,0.924,0.735,0.379,0.48
+Hybrid,0.932,0.862,0.747,0.269,0.076
