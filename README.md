@@ -13,9 +13,11 @@ A pipeline that turns one scanned room into a simple BIM model (walls, floor sla
 |---|---|---|
 | Stage 1: geometry only | 0.63 | 0.67 |
 | Stage 2: PointNet++ only | 0.70 | 0.74 |
-| **Stage 2: hybrid (network + geometry)** | **0.73** | **0.78** |
+| Stage 2: PointNet++ + geometry (hybrid) | 0.73 | 0.78 |
+| Stage 2: RandLA-Net only | 0.74 | 0.77 |
+| **Stage 2: RandLA-Net + geometry (hybrid)** | **0.75** | **0.78** |
 
-The hybrid beats both of its parts on walls, and unlike the network alone, it still produces a clean IFC model.
+With either network, the hybrid scores best on walls, and unlike a network on its own, it produces a clean IFC model. RandLA-Net is the stronger network on every class (13-class mIoU 0.60 against 0.54 for PointNet++).
 
 ## What it does (stage 1)
 
@@ -53,7 +55,18 @@ The synthetic room (`tests/make_synthetic_room.py`) is written in the exact S3DI
 
 ## Stage 2: adding deep learning
 
-`scan_to_bim_stage2.ipynb` trains a **PointNet++** segmentation network (written out in plain PyTorch, about 1 million parameters) on S3DIS Areas 1, 2, 3, 4 and 6, and tests on Area 5, the standard split. Every 10th training room (21 rooms) was held back for validation and used to pick the best checkpoint, so Area 5 was not used to choose anything. Training: 30 epochs of 500 batches of 16 blocks (1.5 m × 1.5 m columns, 4,096 points each, 4 cm sampling), about 2 hours on a free Colab T4 GPU.
+Stage 2 trains a point-cloud segmentation network on S3DIS Areas 1, 2, 3, 4 and 6 and tests on Area 5, the standard split. Every 10th training room (21 rooms) was held back for validation and used to pick the best checkpoint, so Area 5 was not used to choose anything. Two networks were trained, both written out in plain PyTorch so they run on a free Colab GPU without compiled extensions. One setting, `MODEL`, chooses between them, and each keeps its own checkpoints and results.
+
+| | PointNet++ (`scan_to_bim_stage2.ipynb`) | RandLA-Net (`scan_to_bim_stage2_randlanet.ipynb`) |
+|---|---|---|
+| Paper | Qi et al., NeurIPS 2017 | Hu et al., CVPR 2020 |
+| Parameters | 1.0 M | 5.0 M |
+| What it sees at once | 1.5 m × 1.5 m column, 4,096 points | the 40,960 points nearest a random centre (a 4–6 m patch) |
+| Key ideas | farthest point sampling, ball grouping, max pooling | random sampling, local spatial encoding, attentive pooling |
+| Training | 30 epochs × 500 steps × 16 blocks, Adam, cosine schedule | 30 epochs × 500 steps × 4 patches, Adam, ×0.95 per epoch, mixed precision |
+| Best epoch (validation mIoU) | 30 (0.70) | 29 (0.75) |
+
+For RandLA-Net, each point's 16 nearest neighbours are found once per room and looked up for every patch, instead of being recomputed at every step; this made training several times faster. Both use 4 cm sampling and the same 9 input features (position in the patch, colour, position in the room).
 
 It then compares three approaches on exactly the same points of every Area 5 room:
 
@@ -61,50 +74,56 @@ It then compares three approaches on exactly the same points of every Area 5 roo
 2. **Network only:** the class the network predicts for each point.
 3. **Hybrid:** the network's labels feed the stage-1 geometry. Walls are fitted only to points the network calls wall, floor and ceiling heights come from its floor and ceiling points, and doors and windows are taken from clusters of points the network calls door or window next to a wall. The output is still a clean IFC model.
 
-### Network alone: standard S3DIS scores (Area 5, 13 classes, pooled over all points)
+### Networks alone: standard S3DIS scores (Area 5, 13 classes, pooled over all points)
 
-**Overall accuracy 0.82, mIoU 0.54.**
+| | OA | mIoU | ceiling | floor | wall | beam | column | window | door | table | chair | sofa | bookcase | board | clutter |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| PointNet++ | 0.82 | 0.54 | 0.87 | 0.97 | 0.73 | 0.00 | 0.13 | 0.57 | 0.29 | 0.67 | 0.75 | 0.46 | 0.61 | 0.55 | 0.42 |
+| RandLA-Net | **0.85** | **0.60** | **0.89** | **0.98** | **0.77** | 0.00 | **0.16** | **0.59** | **0.36** | **0.73** | **0.85** | **0.69** | **0.69** | **0.63** | **0.47** |
 
-| ceiling | floor | wall | beam | column | window | door | table | chair | sofa | bookcase | board | clutter |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 0.87 | 0.97 | 0.73 | 0.00 | 0.13 | 0.57 | 0.29 | 0.67 | 0.75 | 0.46 | 0.61 | 0.55 | 0.42 |
+RandLA-Net is better on every class except beams, which neither network learns (beams are rare and look like ceiling). Both were trained for 2–3 hours on a free GPU; the RandLA-Net paper trains for 100 epochs, so these are compact, briefly trained models and not meant to compete with state-of-the-art results.
 
-Best validation mIoU was 0.70, reached at the last epoch (30), so longer training would probably help. These numbers are for a compact model trained briefly on a free GPU and are not meant to compete with state-of-the-art architectures.
+![Combined comparison: geometry, PointNet++ and RandLA-Net, alone and as hybrids](S3DIS/outputs_compare/area5_all_methods.png)
 
 ### Geometry vs network vs hybrid (Area 5, 67 rooms, storage_2 flagged REVIEW)
 
-![IoU on Area 5: geometry vs network vs hybrid](S3DIS/outputs_stage2/area5_comparison.png)
-
-Mean IoU per room:
+Mean IoU per room (stage-1 classes, same points for every method):
 
 | | Floor | Ceiling | Wall | Door | Window |
 |---|---|---|---|---|---|
-| Baseline (geometry) | 0.93 | 0.86 | 0.63 | 0.04 | 0.03 |
-| Network only | **0.97** | **0.91** | 0.70 | **0.27** | **0.41** |
-| Hybrid | 0.93 | 0.86 | **0.73** | 0.19 | 0.07 |
+| Geometry only | 0.93 | 0.86 | 0.63 | 0.04 | 0.03 |
+| PointNet++ only | 0.97 | 0.91 | 0.70 | 0.27 | 0.41 |
+| PointNet++ + geometry (hybrid) | 0.93 | 0.86 | 0.73 | 0.19 | 0.07 |
+| RandLA-Net only | **0.97** | **0.92** | 0.74 | **0.38** | **0.48** |
+| RandLA-Net + geometry (hybrid) | 0.93 | 0.86 | **0.75** | 0.27 | 0.08 |
 
 IoU pooled over all points:
 
 | | Floor | Ceiling | Wall | Door | Window |
 |---|---|---|---|---|---|
-| Baseline (geometry) | 0.94 | 0.82 | 0.67 | 0.04 | 0.03 |
-| Network only | **0.97** | **0.88** | 0.74 | **0.29** | **0.58** |
-| Hybrid | 0.94 | 0.83 | **0.78** | 0.23 | 0.07 |
+| Geometry only | 0.94 | 0.82 | 0.67 | 0.04 | 0.03 |
+| PointNet++ only | 0.97 | 0.88 | 0.74 | 0.29 | 0.58 |
+| PointNet++ + geometry (hybrid) | 0.94 | 0.83 | 0.78 | 0.23 | 0.07 |
+| RandLA-Net only | **0.97** | **0.90** | 0.77 | **0.35** | **0.60** |
+| RandLA-Net + geometry (hybrid) | 0.94 | 0.83 | **0.78** | 0.28 | 0.08 |
 
 Doors and windows as model elements (a predicted opening counts as found if its centre is within 60 cm of a ground-truth door or window):
 
 | | Ground truth | Found | False detections |
 |---|---|---|---|
-| Baseline (geometry) | 177 | 108 | 17 |
-| Hybrid | 177 | 108 | 29 |
+| Geometry only | 177 | 108 | 17 |
+| PointNet++ hybrid | 177 | 108 | 29 |
+| RandLA-Net hybrid | 177 | 113 | 33 |
 
 **What this shows.**
 
-- **Walls: the hybrid is best.** The network decides which points belong to walls, and the geometry turns them into clean planes. Together they beat both the geometric baseline (+0.10 mean IoU) and the network alone (+0.03).
-- **Doors and windows: the network sees them, but the hybrid loses most of it.** The network labels door points (0.27 IoU) and window points (0.41) far better than geometry, but the step that turns those points into rectangular openings in the walls does not yet use that information well: it finds the same number of openings as geometry alone, with more false detections. This is the main thing to improve.
-- **Floor and ceiling:** the hybrid stays at the geometry's level, while the network alone is better (0.97 / 0.91). The hybrid should take these labels from the network directly.
+- **A better network lifts everything.** RandLA-Net beats PointNet++ on every class, alone and inside the hybrid.
+- **Walls: the hybrid is best with both networks,** but the margin shrinks as the network gets stronger: +0.03 mean IoU over PointNet++ alone, +0.01 over RandLA-Net alone. With a strong network, the hybrid's main value is no longer accuracy but the output: clean planar walls with cut openings that open in Revit, which raw labelled points are not.
+- **The hybrid fails badly in a few rooms,** mostly storage rooms and cluttered offices (e.g. storage_1: network 0.46, hybrid 0.30), where the geometry rejects or misplaces walls that the network labelled correctly.
+- **Doors and windows: the networks see them, the hybrid loses most of it.** RandLA-Net labels door points at 0.38 IoU and window points at 0.48, but the step that turns them into rectangular openings finds only 5 more openings than geometry alone (113 against 108 of 177), with more false detections. This is the clearest thing to improve.
+- **Floor and ceiling:** the hybrid stays at the geometry's level while the networks are better; the hybrid should take these labels from the network.
 
-These are first-run results, recorded before any change based on Area 5. Improvements to the door, window, floor and ceiling steps will be tuned on the 21 validation rooms, not on Area 5, and Area 5 will be run once more at the end.
+These are first-run results for both networks, recorded before any change based on Area 5. Improvements to the door, window, floor and ceiling steps will be tuned on the 21 validation rooms, not on Area 5, and Area 5 will be run once more at the end.
 
 The stage-1 functions are imported from `s2b_core.py`, which is generated from `scan_to_bim.py` by `tools/make_core.py`, so both stages run exactly the same geometry code. `tests/make_synthetic_areas.py` builds six small synthetic Areas for testing the whole notebook on a CPU (`S2_QUICK=1`).
 
@@ -112,7 +131,7 @@ The stage-1 functions are imported from `s2b_core.py`, which is generated from `
 
 **Stage 1:** open `scan_to_bim.ipynb` in Google Colab and run the cells top to bottom. The first run downloads S3DIS (Aligned Version, about 4 GB) from a mirror, keeps a copy in your Drive, and unzips only Area_1. Every threshold is in one settings cell, in metres.
 
-**Stage 2:** open `scan_to_bim_stage2.ipynb` in Colab with a **T4 GPU** runtime and run all. The first session unzips all six Areas and caches them at 4 cm in your Drive (about 30 minutes). Training saves a checkpoint to Drive after every epoch, so after a disconnect, running all again continues where it stopped.
+**Stage 2:** open `scan_to_bim_stage2.ipynb` (PointNet++) or `scan_to_bim_stage2_randlanet.ipynb` (RandLA-Net) in Colab with a **T4 GPU** runtime and run all; the only difference between them is the `MODEL` setting. Once both have run, section 11 prints and plots the combined comparison. The first session unzips all six Areas and caches them at 4 cm in your Drive (about 30 minutes). Training saves a checkpoint to Drive after every epoch, so after a disconnect, running all again continues where it stopped.
 
 To test without S3DIS:
 
@@ -122,6 +141,7 @@ S3DIS_ROOT=tests/data S3DIS_AREA=Area_T S3DIS_ROOM=testRoom_1 OUT_DIR=tests/out 
 
 python tests/make_synthetic_areas.py tests/data_areas
 S3DIS_ROOT=tests/data_areas S2_QUICK=1 S2_WORK=tests/s2_work python scan_to_bim_stage2.py
+S3DIS_ROOT=tests/data_areas S2_QUICK=1 S2_MODEL=randlanet S2_WORK=tests/s2_work python scan_to_bim_stage2.py
 ```
 
 ## Known limitations
@@ -136,8 +156,8 @@ S3DIS_ROOT=tests/data_areas S2_QUICK=1 S2_WORK=tests/s2_work python scan_to_bim_
 
 ## Roadmap
 
-- **Improve the hybrid's door, window, floor and ceiling steps,** tuned on the validation rooms, then a final Area 5 run.
-- **Add RandLA-Net** as a second network in the same hybrid, for a three-way comparison.
+- **Improve the hybrid's door, window, floor and ceiling steps,** and find out why it fails in storage rooms, tuned on the validation rooms, then a final Area 5 run for both networks.
+- **Train longer** (the RandLA-Net paper uses 100 epochs; this used 30).
 - **Stage 3:** capture a real room with a phone (photogrammetry), run the pipeline, and check dimensions against tape measurements.
 
 Earlier exploration notebooks (PointNet on a single room) are kept in `archive/`.

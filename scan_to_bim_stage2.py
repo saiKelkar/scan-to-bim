@@ -16,7 +16,8 @@
 # Stage 1 found walls, floors and ceilings with geometry alone. On the held-out S3DIS Area 5 it reached wall IoU 0.63,
 # but it almost never found doors, because a closed door sits flat in the wall and looks like wall.
 #
-# This notebook trains a point-cloud segmentation network (**PointNet++**) and tests three things on Area 5:
+# This notebook trains a point-cloud segmentation network, **PointNet++** or **RandLA-Net** (choose in section 3),
+# and tests three things on Area 5:
 #
 # 1. **Baseline:** stage 1, geometry only (the frozen settings from stage 1).
 # 2. **Network only:** the class the network predicts for every point.
@@ -128,14 +129,22 @@ print({a: len(os.listdir(os.path.join(DATA_ROOT, a))) for a in AREAS if os.path.
 # %% [markdown]
 # ## 3. Settings
 #
-# `epochs × steps_per_epoch × batch` = how many 1.5 m blocks the network sees in training. With the defaults that is
-# 30 × 500 × 16 = 240,000 blocks, about 2 hours on a T4.
+# **Choose the network here.** `MODEL = "pointnet2"` or `MODEL = "randlanet"`. Each model keeps its own checkpoints,
+# predictions and results in separate Drive folders, so running one never overwrites the other.
+#
+# - **PointNet++** sees 1.5 m × 1.5 m columns of 4,096 points: 30 epochs × 500 steps × 16 blocks, about 2 hours on a T4.
+# - **RandLA-Net** sees much bigger pieces, the 40,960 points nearest to a random centre (roughly a 4–6 m patch of room):
+#   30 epochs × 500 steps × 4 patches, about 2.5–3 hours on a T4.
 
 # %%
+MODEL = os.environ.get("S2_MODEL", "pointnet2")        # "pointnet2" or "randlanet"
+assert MODEL in ("pointnet2", "randlanet"), MODEL
+
 DRIVE = "/content/drive/MyDrive/S3DIS" if IN_COLAB else os.environ.get("S2_WORK", "s2_work")
-CACHE_DIR = os.path.join(DRIVE, "cache_4cm")       # downsampled rooms (.npy), made once (same folder as above)
-CKPT_DIR = os.path.join(DRIVE, "stage2_checkpoints")
-OUT_DIR = os.path.join(DRIVE, "outputs_stage2")
+CACHE_DIR = os.path.join(DRIVE, "cache_4cm")       # downsampled rooms (.npy), made once, shared by both models
+SUFFIX = "" if MODEL == "pointnet2" else "_randlanet"   # PointNet++ keeps the folder names from the first run
+CKPT_DIR = os.path.join(DRIVE, "stage2_checkpoints" + SUFFIX)
+OUT_DIR = os.path.join(DRIVE, "outputs_stage2" + SUFFIX)
 for d in (CACHE_DIR, CKPT_DIR, OUT_DIR):
     os.makedirs(d, exist_ok=True)
 
@@ -145,17 +154,24 @@ NUM_CLASSES = len(core.CLASSES)
 
 CFG = dict(
     voxel=0.04,            # one point per 4 cm cube for the network
-    block=1.5,             # network looks at 1.5 m x 1.5 m columns of the room
-    num_points=4096,       # points per block
+    block=1.5,             # PointNet++: 1.5 m x 1.5 m columns of the room
+    num_points=4096,       # points per training sample
     batch=16, epochs=30, steps_per_epoch=500,
     lr=1e-3, weight_decay=1e-4,
-    val_blocks=400,        # validation blocks from held-back training rooms
+    val_blocks=400,        # validation samples from held-back training rooms
     workers=2, seed=0,
-    infer_stride=0.75,     # overlapping blocks at test time; every point is predicted several times and averaged
+    infer_stride=0.75,     # PointNet++: overlapping blocks at test time, predictions averaged
     infer_batch=16,
 )
+if MODEL == "randlanet":
+    CFG.update(num_points=40960, batch=4, lr=1e-2, weight_decay=0.0, val_blocks=100, infer_batch=4,
+               k_neighbors=16, ratios=[4, 4, 4, 4, 2], d_out=[16, 64, 128, 256, 512],
+               lr_decay=0.95,          # learning rate x0.95 every epoch, as in the RandLA-Net paper
+               infer_cover=2)          # every point is predicted at least twice at test time
 if os.environ.get("S2_QUICK"):   # tiny settings used only to test this notebook on a CPU
-    CFG.update(voxel=0.06, num_points=1024, batch=2, epochs=2, steps_per_epoch=3, val_blocks=4, workers=0, infer_batch=4)
+    CFG.update(voxel=0.06, num_points=1024 if MODEL == "pointnet2" else 2048, batch=2, epochs=2,
+               steps_per_epoch=3, val_blocks=4, workers=0, infer_batch=2)
+print("MODEL:", MODEL)
 
 # Use exactly the stage-1 settings that were frozen before the Area 5 test
 FROZEN = os.path.join(REPO_DIR if IN_COLAB else os.getcwd(), "S3DIS", "outputs_Area_5", "frozen_params.json")
@@ -216,6 +232,15 @@ counts = np.bincount(np.concatenate([ROOMS[k][:, 6].astype(int) for k in train_k
 print(f"train rooms {len(train_keys)}, validation rooms {len(val_keys)}, test rooms {len(test_keys)}")
 print("training points per class:", dict(zip(core.CLASSES, counts.tolist())))
 
+# RandLA-Net: the 16 nearest neighbours of every point, found once per room (about a minute for all of S3DIS).
+# Each training patch then just looks them up, instead of recomputing them at every step.
+ROOM_NB = {}
+if MODEL == "randlanet":
+    t0 = time.time()
+    for key, a in ROOMS.items():
+        ROOM_NB[key] = cKDTree(a[:, :3]).query(a[:, :3], k=CFG["k_neighbors"], workers=-1)[1].astype(np.int32)
+    print(f"neighbour lists for {len(ROOM_NB)} rooms in {time.time()-t0:.0f}s")
+
 # %% [markdown]
 # ## 5. Blocks: what the network actually sees
 #
@@ -257,12 +282,58 @@ class BlockDataset(torch.utils.data.Dataset):
         idx = np.flatnonzero(m)
         sel = rng.choice(idx, N, replace=len(idx) < N)
         x = block_features(a[sel], c, self.mins[k], self.maxs[k])
-        if self.train:                               # augmentation: rotate about z, scale, jitter
-            th = rng.uniform(0, 2 * np.pi); cs, sn = np.cos(th), np.sin(th)
-            x[:, :2] = x[:, :2] @ np.array([[cs, -sn], [sn, cs]], np.float32).T
-            x[:, :3] *= rng.uniform(0.9, 1.1)
-            x[:, :3] += rng.normal(0, 0.005, (N, 3)).astype(np.float32)
+        if self.train:
+            augment(x, rng)
         return torch.from_numpy(x), torch.from_numpy(a[sel, 6].astype(np.int64))
+
+
+def augment(x, rng):
+    """Rotate about z, scale and jitter (in place), so the network does not memorise one orientation."""
+    th = rng.uniform(0, 2 * np.pi); cs, sn = np.cos(th), np.sin(th)
+    x[:, :2] = x[:, :2] @ np.array([[cs, -sn], [sn, cs]], np.float32).T
+    x[:, :3] *= rng.uniform(0.9, 1.1)
+    x[:, :3] += rng.normal(0, 0.005, (len(x), 3)).astype(np.float32)
+
+
+def patch_neighbours(key, idx):
+    """Level-0 neighbours of a patch, looked up from the room's precomputed lists and renumbered to the patch.
+    A neighbour that falls outside the patch (only at its edge) is replaced by the point itself."""
+    nb = ROOM_NB[key][idx]
+    inv = np.full(len(ROOM_NB[key]), -1, np.int64); inv[idx] = np.arange(len(idx))
+    local = inv[nb]
+    rows = np.broadcast_to(np.arange(len(idx))[:, None], local.shape)
+    return np.where(local < 0, rows, local)
+
+
+class CropDataset(BlockDataset):
+    """RandLA-Net input: the num_points points nearest to a random centre point (a large patch of the room),
+    in random order. Random order matters: RandLA-Net downsamples by simply keeping the first part of the list."""
+
+    def __init__(self, keys, *args, **kw):
+        super().__init__(keys, *args, **kw)
+        self.keys = list(keys)
+        self.trees = [None] * len(self.rooms)          # built on first use, per worker
+
+    def __getitem__(self, i):
+        rng = np.random.default_rng(None if self.train else self.seed + i)
+        k = rng.choice(len(self.rooms), p=self.p)
+        a, N = self.rooms[k], CFG["num_points"]
+        c = a[rng.integers(len(a)), :3]
+        if len(a) <= N:
+            idx = np.arange(len(a)); idx = np.r_[idx, rng.choice(idx, N - len(idx))]
+        else:
+            if self.trees[k] is None:
+                self.trees[k] = cKDTree(a[:, :3])
+            idx = self.trees[k].query(c, k=N)[1]
+        idx = rng.permutation(idx)
+        x = block_features(a[idx], c[:2], self.mins[k], self.maxs[k])
+        if self.train:
+            augment(x, rng)
+        nb0 = patch_neighbours(self.keys[k], idx)
+        return torch.from_numpy(x), torch.from_numpy(a[idx, 6].astype(np.int64)), torch.from_numpy(nb0)
+
+
+SampleDataset = BlockDataset if MODEL == "pointnet2" else CropDataset
 
 
 # %% [markdown]
@@ -378,10 +449,140 @@ class PointNet2Seg(nn.Module):
         return self.head(l0.transpose(1, 2))           # (B, classes, N)
 
 
-model = PointNet2Seg(NUM_CLASSES, num_points=CFG["num_points"]).to(DEVICE)
-print(f"PointNet++: {sum(p.numel() for p in model.parameters())/1e6:.2f} M parameters")
+# %% [markdown]
+# ## 6b. The other network: RandLA-Net (also in plain PyTorch)
+#
+# RandLA-Net (Hu et al., CVPR 2020) was designed for large scenes. Three ideas make it fast enough to look at
+# 40,960 points at once, ten times more than PointNet++ above:
+#
+# - **Random sampling instead of farthest point sampling.** The input arrives in random order, so keeping the first
+#   quarter of the list *is* a random sample. It costs nothing, where farthest point sampling is the slowest part of
+#   PointNet++.
+# - **Local spatial encoding.** For every point and each of its 16 nearest neighbours, the network gets the two
+#   positions, their difference and their distance, so it knows the exact shape of the neighbourhood.
+# - **Attentive pooling.** Instead of a plain max over the neighbours, it learns a weight for each neighbour and takes
+#   a weighted sum, so important neighbours count more.
+#
+# Each encoder layer applies this twice inside a residual block, then keeps a random quarter of the points
+# (40,960 → 10,240 → 2,560 → 640 → 160 → 80). The decoder copies features back up level by level from the nearest
+# coarser point. Neighbour lists are computed on the GPU inside the model, so it plugs into exactly the same training
+# loop as PointNet++.
+
+# %%
+def knn(query, ref, k, chunk=1024):
+    """Indices (B, Nq, k) of the k nearest `ref` points for every `query` point, in chunks to fit GPU memory."""
+    out = []
+    for s in range(0, query.shape[1], chunk):
+        out.append(torch.cdist(query[:, s:s + chunk], ref).topk(k, dim=-1, largest=False)[1])
+    return torch.cat(out, 1)
+
+
+def gather_nb(feat, idx):
+    """feat (B, C, N, 1), idx (B, M, K) -> neighbour features (B, C, M, K)."""
+    B, C = feat.shape[:2]; M, K = idx.shape[1:]
+    f = feat.squeeze(-1)
+    return torch.gather(f, 2, idx.reshape(B, 1, M * K).expand(-1, C, -1)).reshape(B, C, M, K)
+
+
+class MLP2d(nn.Module):
+    def __init__(self, c_in, c_out, act=True):
+        super().__init__()
+        self.conv, self.bn, self.act = nn.Conv2d(c_in, c_out, 1, bias=False), nn.BatchNorm2d(c_out), act
+
+    def forward(self, x):
+        x = self.bn(self.conv(x))
+        return F.leaky_relu(x, 0.2) if self.act else x
+
+
+class AttentivePooling(nn.Module):
+    def __init__(self, c_in, c_out):
+        super().__init__()
+        self.score = nn.Conv2d(c_in, c_in, 1, bias=False)
+        self.mlp = MLP2d(c_in, c_out)
+
+    def forward(self, f):                              # f (B, C, N, K)
+        w = F.softmax(self.score(f), dim=3)           # one learned weight per neighbour and channel
+        return self.mlp((f * w).sum(3, keepdim=True))  # (B, C_out, N, 1)
+
+
+class LocalFeatureAggregation(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.pos1, self.att1 = MLP2d(10, d // 2), AttentivePooling(d, d // 2)
+        self.pos2, self.att2 = MLP2d(d // 2, d // 2), AttentivePooling(d, d)
+
+    def forward(self, xyz, feat, nidx):                # xyz (B,N,3), feat (B,d/2,N,1), nidx (B,N,K)
+        nb = gather_nb(xyz.transpose(1, 2).unsqueeze(-1), nidx)          # (B,3,N,K)
+        ctr = xyz.transpose(1, 2).unsqueeze(-1).expand_as(nb)
+        rel = ctr - nb
+        enc = torch.cat([rel.norm(dim=1, keepdim=True), rel, ctr, nb], 1)  # local spatial encoding, 10 channels
+        f_xyz = self.pos1(enc)
+        f = self.att1(torch.cat([gather_nb(feat, nidx), f_xyz], 1))
+        f_xyz = self.pos2(f_xyz)
+        return self.att2(torch.cat([gather_nb(f, nidx), f_xyz], 1))   # (B, d, N, 1)
+
+
+class DilatedResidualBlock(nn.Module):
+    def __init__(self, d_in, d_out):
+        super().__init__()
+        self.mlp1 = MLP2d(d_in, d_out // 2)
+        self.lfa = LocalFeatureAggregation(d_out)
+        self.mlp2 = MLP2d(d_out, 2 * d_out, act=False)
+        self.shortcut = MLP2d(d_in, 2 * d_out, act=False)
+
+    def forward(self, feat, xyz, nidx):
+        f = self.mlp2(self.lfa(xyz, self.mlp1(feat), nidx))
+        return F.leaky_relu(f + self.shortcut(feat), 0.2)
+
+
+class RandLANet(nn.Module):
+    def __init__(self, num_classes, in_ch=9, d_out=(16, 64, 128, 256, 512), ratios=(4, 4, 4, 4, 2), k=16):
+        super().__init__()
+        self.k, self.ratios = k, list(ratios)
+        self.fc0 = nn.Linear(in_ch, 8); self.bn0 = nn.BatchNorm1d(8)
+        self.encoder, c, skips = nn.ModuleList(), 8, []
+        for d in d_out:
+            self.encoder.append(DilatedResidualBlock(c, d)); c = 2 * d; skips.append(c)
+        self.mid = MLP2d(c, c)
+        dec_skip = [skips[0]] + skips[:-1]                    # channels of the skip connection at each decoder level
+        self.decoder = nn.ModuleList()
+        for s in reversed(dec_skip):
+            self.decoder.append(MLP2d(c + s, s)); c = s
+        self.head = nn.Sequential(MLP2d(c, 64), MLP2d(64, 32), nn.Dropout(0.5), nn.Conv2d(32, num_classes, 1))
+
+    def forward(self, x, nb0=None):                   # x (B, N, 9), points in random order
+        with torch.no_grad():                         # neighbour lists for every level (level 0 can be given)
+            xyz, nidx, pool, up = [x[..., :3].contiguous()], [], [], []
+            for i, r in enumerate(self.ratios):
+                p = xyz[-1]; n_next = max(p.shape[1] // r, 1)
+                nb = nb0 if (i == 0 and nb0 is not None) else knn(p, p, min(self.k, p.shape[1]))
+                nidx.append(nb); pool.append(nb[:, :n_next])        # first n_next points = the random sample
+                xyz.append(p[:, :n_next])
+                up.append(knn(p, xyz[-1], 1))                       # each point -> nearest point one level down
+        f = F.leaky_relu(self.bn0(self.fc0(x).transpose(1, 2)), 0.2).unsqueeze(-1)   # (B, 8, N, 1)
+        skips = []
+        for i, block in enumerate(self.encoder):
+            f = block(f, xyz[i], nidx[i])
+            if i == 0:
+                skips.append(f)
+            f = gather_nb(f, pool[i]).max(3, keepdim=True)[0]        # random sampling + max over neighbours
+            skips.append(f)
+        f = self.mid(skips[-1])
+        for j, dec in enumerate(self.decoder):
+            f = gather_nb(f, up[-j - 1])                             # nearest-neighbour upsampling
+            f = dec(torch.cat([skips[-j - 2], f], 1))
+        return self.head(f).squeeze(-1)                # (B, classes, N)
+
+
+if MODEL == "pointnet2":
+    model = PointNet2Seg(NUM_CLASSES, num_points=CFG["num_points"]).to(DEVICE)
+else:
+    model = RandLANet(NUM_CLASSES, d_out=CFG["d_out"], ratios=CFG["ratios"], k=CFG["k_neighbors"]).to(DEVICE)
+print(f"{MODEL}: {sum(p.numel() for p in model.parameters())/1e6:.2f} M parameters")
 with torch.no_grad():
-    print("output shape check:", model(torch.zeros(2, CFG["num_points"], 9, device=DEVICE)).shape)
+    model.eval()
+    print("output shape check:", model(torch.rand(2, CFG["num_points"], 9, device=DEVICE)).shape)
+    model.train()
 
 # %% [markdown]
 # ## 7. Train (resumes automatically after a disconnect)
@@ -402,14 +603,20 @@ freq = counts / max(counts.sum(), 1)
 class_w = torch.tensor(np.where(freq > 0, 1.0 / np.sqrt(freq + 1e-6), 0.0), dtype=torch.float32)
 class_w = (class_w / class_w[class_w > 0].mean()).to(DEVICE)
 
-train_dl = torch.utils.data.DataLoader(BlockDataset(train_keys, CFG["steps_per_epoch"] * CFG["batch"], True),
+train_dl = torch.utils.data.DataLoader(SampleDataset(train_keys, CFG["steps_per_epoch"] * CFG["batch"], True),
                                        batch_size=CFG["batch"], num_workers=CFG["workers"], drop_last=True,
                                        persistent_workers=CFG["workers"] > 0)
-val_dl = torch.utils.data.DataLoader(BlockDataset(val_keys, CFG["val_blocks"], False, seed=123),
+val_dl = torch.utils.data.DataLoader(SampleDataset(val_keys, CFG["val_blocks"], False, seed=123),
                                      batch_size=CFG["batch"], num_workers=CFG["workers"])
 
 opt = torch.optim.AdamW(model.parameters(), lr=CFG["lr"], weight_decay=CFG["weight_decay"])
-sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda e: 0.5 * (1 + math.cos(math.pi * e / CFG["epochs"])) * 0.99 + 0.01)
+if MODEL == "pointnet2":   # cosine decay
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda e: 0.5 * (1 + math.cos(math.pi * e / CFG["epochs"])) * 0.99 + 0.01)
+else:                      # RandLA-Net paper: x0.95 per epoch
+    sched = torch.optim.lr_scheduler.ExponentialLR(opt, CFG["lr_decay"])
+# Mixed precision (16-bit maths on the GPU's fast cores) for RandLA-Net only; PointNet++ runs exactly as before
+USE_AMP = DEVICE == "cuda" and MODEL == "randlanet"
+scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP)
 LAST, BEST = os.path.join(CKPT_DIR, "last.pt"), os.path.join(CKPT_DIR, "best.pt")
 start_epoch, best_miou, history = 0, -1.0, []
 if os.path.exists(LAST):
@@ -420,16 +627,25 @@ if os.path.exists(LAST):
 
 for epoch in range(start_epoch, CFG["epochs"]):
     t0 = time.time(); model.train(); losses = []
-    for x, y in train_dl:
-        x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
-        loss = F.cross_entropy(model(x), y, weight=class_w)
-        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+    for step, batch in enumerate(train_dl):
+        x, y = batch[0].to(DEVICE, non_blocking=True), batch[1].to(DEVICE, non_blocking=True)
+        extra = {"nb0": batch[2].to(DEVICE, non_blocking=True)} if len(batch) > 2 else {}
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            loss = F.cross_entropy(model(x, **extra), y, weight=class_w)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
         losses.append(loss.item())
+        if epoch == start_epoch and step in (19, 99):
+            print(f"  speed check: {(time.time()-t0)/(step+1):.2f} s per step "
+                  f"-> about {(time.time()-t0)/(step+1)*CFG['steps_per_epoch']/60:.0f} min per epoch")
     sched.step()
     model.eval(); cm = np.zeros((NUM_CLASSES, NUM_CLASSES), np.int64)
     with torch.no_grad():
-        for x, y in val_dl:
-            pred = model(x.to(DEVICE)).argmax(1).cpu().numpy().ravel()
+        for batch in val_dl:
+            x, y = batch[0], batch[1]
+            extra = {"nb0": batch[2].to(DEVICE)} if len(batch) > 2 else {}
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+                pred = model(x.to(DEVICE), **extra).argmax(1).cpu().numpy().ravel()
             cm += np.bincount(y.numpy().ravel() * NUM_CLASSES + pred, minlength=NUM_CLASSES ** 2).reshape(NUM_CLASSES, -1)
     miou, _ = miou_from_cm(cm)
     history.append({"epoch": epoch, "loss": float(np.mean(losses)), "val_mIoU": float(miou),
@@ -455,13 +671,14 @@ if history:
 # %% [markdown]
 # ## 8. Predict every point in Area 5
 #
-# Overlapping blocks (every 0.75 m) cover each room; every point is predicted several times and the class
-# probabilities are averaged. Scores below are the **standard S3DIS numbers**: overall accuracy and mIoU over all
+# PointNet++: overlapping blocks (every 0.75 m) cover each room. RandLA-Net: patches of 40,960 points are centred on
+# the least-predicted points until every point has been predicted at least twice. Either way the class probabilities
+# of every point are averaged. Scores below are the **standard S3DIS numbers**: overall accuracy and mIoU over all
 # 13 classes, pooled over every point in Area 5, so they can be compared with published papers.
 
 # %%
 @torch.no_grad()
-def predict_room(model, a):
+def predict_room(model, a, key=None):
     pts, N, B, S = a[:, :3], CFG["num_points"], CFG["block"], CFG["infer_stride"]
     lo, hi = pts.min(0), pts.max(0)
     probs = np.zeros((len(a), NUM_CLASSES), np.float32); seen = np.zeros(len(a), np.int32)
@@ -499,6 +716,43 @@ def predict_room(model, a):
     return probs / seen[:, None]
 
 
+@torch.no_grad()
+def predict_room_crops(model, a, key):
+    """RandLA-Net: centre each patch on a point that has been predicted the fewest times, until all are covered."""
+    pts, N = a[:, :3], CFG["num_points"]
+    lo, hi = pts.min(0), pts.max(0)
+    tree = cKDTree(pts) if len(a) > N else None
+    probs = np.zeros((len(a), NUM_CLASSES), np.float32); seen = np.zeros(len(a), np.int32)
+    rng = np.random.default_rng(0)
+    batch_x, batch_i = [], []
+
+    def flush():
+        if not batch_x:
+            return
+        nb0 = torch.from_numpy(np.stack([patch_neighbours(key, ii) for ii in batch_i])).to(DEVICE)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=USE_AMP):
+            logits = model(torch.from_numpy(np.stack(batch_x)).to(DEVICE), nb0=nb0)
+        p = F.softmax(logits.float(), 1).cpu().numpy()
+        for k, ii in enumerate(batch_i):
+            np.add.at(probs, ii, p[k].T)
+        batch_x.clear(); batch_i.clear()
+
+    while seen.min() < CFG["infer_cover"]:
+        c = pts[rng.choice(np.flatnonzero(seen == seen.min()))]
+        if tree is None:
+            idx = np.r_[np.arange(len(a)), rng.choice(len(a), N - len(a))]
+        else:
+            idx = tree.query(c, k=N)[1]
+        idx = rng.permutation(idx)
+        np.add.at(seen, idx, 1)
+        batch_x.append(block_features(a[idx], c[:2], lo, hi)); batch_i.append(idx)
+        if len(batch_x) == CFG["infer_batch"]:
+            flush()
+    flush()
+    return probs / seen[:, None]
+
+
+predict_fn = predict_room if MODEL == "pointnet2" else predict_room_crops
 ck = torch.load(BEST, map_location=DEVICE, weights_only=False)
 model.load_state_dict(ck["model"]); model.eval()
 print(f"Using best model from epoch {ck['epoch']+1} (validation mIoU {ck['val_mIoU']:.3f})")
@@ -511,7 +765,7 @@ for k, key in enumerate(test_keys):
     if os.path.exists(f):
         probs = np.load(f)["probs"].astype(np.float32)
     else:
-        probs = predict_room(model, a)
+        probs = predict_fn(model, a, key)
         np.savez_compressed(f, probs=probs.astype(np.float16))
     CM13 += np.bincount(a[:, 6].astype(int) * NUM_CLASSES + probs.argmax(1), minlength=NUM_CLASSES ** 2).reshape(NUM_CLASSES, -1)
     if (k + 1) % 10 == 0 or k + 1 == len(test_keys):
@@ -521,7 +775,7 @@ miou13, iou13 = miou_from_cm(CM13)
 oa13 = np.trace(CM13) / CM13.sum()
 STD = pd.DataFrame({"IoU": iou13}, index=core.CLASSES).round(3)
 STD.to_csv(os.path.join(OUT_DIR, "area5_network_13class_iou.csv"))
-print(f"\nArea 5, network only (13 classes): overall accuracy {oa13:.3f}, mIoU {miou13:.3f}")
+print(f"\nArea 5, {MODEL} only (13 classes): overall accuracy {oa13:.3f}, mIoU {miou13:.3f}")
 print(STD.T.to_string())
 
 # %% [markdown]
@@ -703,11 +957,50 @@ for r in best_rooms:
 print("Saved to", OUT_DIR)
 
 # %% [markdown]
-# ## 11. Notes for the README
+# ## 11. Compare the two networks
+#
+# Reads the saved results of both models from your Drive. It shows both once you have run this notebook with
+# `MODEL = "pointnet2"` and with `MODEL = "randlanet"`. Same rooms, same points, same geometry, only the network differs.
+
+# %%
+DIRS = {"PointNet++": os.path.join(DRIVE, "outputs_stage2"), "RandLA-Net": os.path.join(DRIVE, "outputs_stage2_randlanet")}
+have = {k: d for k, d in DIRS.items() if os.path.exists(os.path.join(d, "area5_summary_mean_per_room.csv"))}
+if len(have) < 2:
+    print("Only results for", list(have) or "no model", "so far. Run the notebook with the other MODEL to compare.")
+else:
+    std = pd.DataFrame({k: pd.read_csv(os.path.join(d, "area5_network_13class_iou.csv"), index_col=0)["IoU"] for k, d in have.items()}).T
+    std.insert(0, "mIoU (13 classes)", std.mean(1))
+    rows = {}
+    for k, d in have.items():
+        mean = pd.read_csv(os.path.join(d, "area5_summary_mean_per_room.csv"), index_col=0)
+        if "Baseline (geometry)" not in rows:
+            rows["Geometry only"] = mean.loc["Baseline (geometry)"]
+        rows[f"{k} only"] = mean.loc["Network only"]
+        rows[f"{k} + geometry (hybrid)"] = mean.loc["Hybrid"]
+    both = pd.DataFrame(rows).T.round(3)
+    opens = pd.concat({k: pd.read_csv(os.path.join(d, "area5_openings.csv"), index_col=0) for k, d in have.items()})
+    print("Standard S3DIS scores, Area 5 (network only, pooled):\n" + std.round(3).to_string() + "\n")
+    print("Mean IoU per room, Area 5:\n" + both.to_string() + "\n")
+    print("Doors and windows as model elements:\n" + opens.to_string())
+    CMP_DIR = os.path.join(DRIVE, "outputs_compare"); os.makedirs(CMP_DIR, exist_ok=True)
+    std.round(3).to_csv(os.path.join(CMP_DIR, "area5_13class_both_networks.csv"))
+    both.to_csv(os.path.join(CMP_DIR, "area5_mean_per_room_all_methods.csv"))
+    fig, ax = plt.subplots(figsize=(10, 4.2))
+    cols = ["#8c8c8c", "#9cc3e6", "#3d8fd1", "#f2c98a", "#e3a33b"]
+    xx = np.arange(5); wb = 0.8 / len(both)
+    for i, (label, col) in enumerate(zip(both.index, cols)):
+        ax.bar(xx + (i - (len(both) - 1) / 2) * wb, both.loc[label].values, wb, label=label, color=col)
+    ax.set_xticks(xx, both.columns); ax.set_ylim(0, 1); ax.set_ylabel("IoU (mean per room)")
+    ax.set_title("S3DIS Area 5: geometry vs PointNet++ vs RandLA-Net, alone and as hybrids"); ax.legend(fontsize=8)
+    fig.tight_layout(); fig.savefig(os.path.join(CMP_DIR, "area5_all_methods.png"), dpi=150)
+    plt.show() if SHOW else plt.close("all")
+
+# %% [markdown]
+# ## 12. Notes for the README
 #
 # - Report the **standard 13-class** numbers (section 8) to compare with papers, and the **baseline vs hybrid** table
 #   (section 10) as your own contribution.
 # - Area 5 was not used for any choice: the stage-1 settings were frozen beforehand and the network was selected on
 #   held-back training rooms.
-# - This PointNet++ is trained for about 2 hours on a free GPU. Published models train much longer and use stronger
+# - Both networks are trained for 2–3 hours on a free GPU. Published models train much longer and use stronger
 #   architectures, so expect lower 13-class numbers than state-of-the-art papers.
