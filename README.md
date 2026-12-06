@@ -74,7 +74,7 @@ Stage 2 trains a point-cloud segmentation network on S3DIS Areas 1, 2, 3, 4 and 
 | Training | 30 epochs × 500 steps × 16 blocks, Adam, cosine schedule | 30 epochs × 500 steps × 4 patches, Adam, ×0.95 per epoch, mixed precision |
 | Best epoch (validation mIoU) | 30 (0.70) | 29 (0.75) |
 
-For RandLA-Net, each point's 16 nearest neighbours are found once per room and looked up for every patch, instead of being recomputed at every step; this made training several times faster. Both use 4 cm sampling and the same 9 input features (position in the patch, colour, position in the room).
+For RandLA-Net, each point's 16 nearest neighbours are found once per room and looked up for every patch, instead of being recomputed at every step, and RandLA-Net uses mixed precision. These were meant to speed training up, but the training log shows no faster epochs (about 20.4 minutes per epoch before, 21.4 after), so the bottleneck is probably elsewhere, most likely building the 40,960-point patches on the CPU. Both use 4 cm sampling and the same 9 input features (position in the patch, colour, position in the room).
 
 It then compares three approaches on exactly the same points of every Area 5 room:
 
@@ -89,7 +89,7 @@ It then compares three approaches on exactly the same points of every Area 5 roo
 | PointNet++ | 0.82 | 0.54 | 0.87 | 0.97 | 0.73 | 0.00 | 0.13 | 0.57 | 0.29 | 0.67 | 0.75 | 0.46 | 0.61 | 0.55 | 0.42 |
 | RandLA-Net | **0.85** | **0.60** | **0.89** | **0.98** | **0.77** | 0.00 | **0.16** | **0.59** | **0.36** | **0.73** | **0.85** | **0.69** | **0.69** | **0.63** | **0.47** |
 
-RandLA-Net is better on every class except beams, which neither network learns (beams are rare and look like ceiling). Both were trained for 2–3 hours on a free GPU; the RandLA-Net paper trains for 100 epochs, so these are compact, briefly trained models and not meant to compete with state-of-the-art results.
+RandLA-Net is better on every class except beams, which neither network learns (beams are rare and look like ceiling). PointNet++ trained for 1.7 hours and RandLA-Net for about 10 hours (over several sessions) on a free GPU; the RandLA-Net paper trains for 100 epochs, so these are compact, briefly trained models and not meant to compete with state-of-the-art results.
 
 ![Combined comparison: geometry, PointNet++ and RandLA-Net, alone and as hybrids](S3DIS/outputs_compare/area5_all_methods.png)
 
